@@ -283,9 +283,50 @@ def _has_serviceapp():
     )
 
 
+_NEW_EXTEPLAYER3 = None
+
+
+def _detect_new_exteplayer3():
+    if os.path.isdir("/usr/lib/exteplayer3_deps"):
+        return True
+    try:
+        import re
+        import subprocess
+        import threading
+        proc = subprocess.Popen(["exteplayer3"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        chunks = []
+
+        def _read():
+            try:
+                data = proc.stdout.read()
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", "replace")
+                chunks.append(data)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_read)
+        reader.daemon = True
+        reader.start()
+        reader.join(2.0)
+        if reader.is_alive():
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        out = "".join(chunks)
+        m = re.search(r'"EPLAYER3_EXTENDED"\s*:\s*\{\s*"version"\s*:\s*(\d+)', out or "")
+        return bool(m and int(m.group(1)) >= 181)
+    except Exception:
+        return False
+
+
 def _has_new_exteplayer3():
-    # VTi-Paket legt /usr/lib/exteplayer3_deps an; openATV/Py3 linkt direkt gegen System-Libs
-    return os.path.isdir("/usr/lib/exteplayer3_deps") or _PY3
+    global _NEW_EXTEPLAYER3
+    if _NEW_EXTEPLAYER3 is None:
+        _NEW_EXTEPLAYER3 = _detect_new_exteplayer3()
+        _dbg("exteplayer3 >= v181 erkannt: %s" % _NEW_EXTEPLAYER3)
+    return _NEW_EXTEPLAYER3
 
 
 def _resolve_hls_best_variant(url, user_agent=""):
@@ -410,18 +451,45 @@ def _build_local_playlist(master_url, user_agent=""):
         data = "\n".join(out).encode("utf-8")
 
         class _Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
             def do_GET(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
             def log_message(self, *args):
                 pass
 
         server = HTTPServer(("127.0.0.1", 0), _Handler)
-        server.timeout = 5.0
         port = server.server_address[1]
-        t = threading.Thread(target=lambda: (server.handle_request(), server.server_close()))
+
+        # Mehrere Requests ueber 20s bedienen: natives ServiceApp (z.B.
+        # openATV mit aktivem HLS-Explorer) oder GStreamer oeffnet vor dem
+        # eigentlichen Player eine Probe-Verbindung. Ein einmaliges
+        # handle_request() wuerde danach sofort schliessen -> Connection refused.
+        def _serve():
+            import time as _time
+            deadline = _time.time() + 20.0
+            try:
+                while True:
+                    remaining = deadline - _time.time()
+                    if remaining <= 0:
+                        break
+                    server.timeout = remaining
+                    server.handle_request()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_serve)
         t.daemon = True
         t.start()
         return "http://127.0.0.1:%d/live.m3u8" % port
@@ -664,15 +732,29 @@ def _push_serviceapp_native_settings(opts, ext3):
     (siehe Commits 2788571 / 2fe6cd3)."""
     try:
         from Components.config import config
-        from Plugins.SystemPlugins.ServiceApp.serviceapp_client import (
-            setExtEplayer3Settings, setServiceAppSettings, OPTIONS_SERVICEEXTEPLAYER3
-        )
-        debug_logging = config.plugins.serviceapp.debug_logging.value
-
         try:
             from Plugins.SystemPlugins.ServiceApp.serviceapp_caps import HAS_NATIVE_REFERER as has_new_serviceapp
         except ImportError:
             has_new_serviceapp = False
+
+        # Auf openATV/Py3 (natives ServiceApp ohne VTi serviceapp_caps) hat
+        # setExtEplayer3Settings bis zu 19 Parameter und config.plugins.serviceapp
+        # kennt kein debug_logging (heisst dort 'debug'). ServiceApps eigenes
+        # init_serviceapp_settings() pusht alle Felder typsicher und verlustfrei.
+        if _PY3 and not has_new_serviceapp:
+            try:
+                from Plugins.SystemPlugins.ServiceApp.plugin import init_serviceapp_settings
+                init_serviceapp_settings()
+                return
+            except Exception as ie:
+                _dbg("_push_serviceapp_native_settings init_serviceapp_settings fallback: %s" % ie)
+
+        from Plugins.SystemPlugins.ServiceApp.serviceapp_client import (
+            setExtEplayer3Settings, setServiceAppSettings, OPTIONS_SERVICEEXTEPLAYER3
+        )
+        _dbg_cfg = getattr(config.plugins.serviceapp, "debug_logging", None)
+        debug_logging = _dbg_cfg.value if _dbg_cfg is not None else False
+
         try:
             from Plugins.SystemPlugins.ServiceApp.serviceapp_caps import HAS_HLS_QUALITY_SELECT as has_quality_select
         except ImportError:
@@ -747,8 +829,8 @@ def _push_serviceapp_native_settings(opts, ext3):
                 opts.autoturnon_subtitles.value,
                 **extra_kwargs
             )
-    except Exception:
-        pass
+    except Exception as e:
+        _dbg("_push_serviceapp_native_settings error: %s" % e)
 
 
 def _restore_backup_dict(backup):
