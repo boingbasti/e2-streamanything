@@ -1812,6 +1812,12 @@ def _open_native_timer_editor(session, item):
         begin = (int(_time.time()) // 60 + 5) * 60
         end   = begin + 3600
         draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None)
+        if hasattr(draft, "marginBefore"):
+            # openATV rechnet bei Aufnahmen den eingestellten Vor-/Nachlauf
+            # dazu. Hier soll genau die gewaehlte Zeit gelten.
+            draft.marginBefore = draft.marginAfter = 0
+            draft.eventBegin   = begin
+            draft.eventEnd     = end
         # Vorbelegung fuer das Feld "Speicherort". Gespeichert wird der Ordner
         # nur, wenn er im Dialog geaendert wurde, sonst gilt die Einstellung.
         preset = _fs_path(_get_setting("recording_dir", RECORDING_DIR) or RECORDING_DIR).rstrip("/\\") + "/"
