@@ -298,24 +298,75 @@ def _play_item_bg(session, item, idx, items, url, on_close=None):
 RECORDING_DIR = "/media/hdd/movie/StreamAnything"
 
 
-def _get_recording_dir():
-    d = _get_setting("recording_dir", RECORDING_DIR)
-    if not d:
-        d = RECORDING_DIR
-    d_fs = _fs_path(d).rstrip("/\\")
+_DIR_CHECK_TIMEOUT = 15
+
+
+def _prepare_recording_dir(d_fs):
+    # Legt den Ordner bei Bedarf an und prueft per Testdatei, ob er wirklich
+    # beschreibbar ist (os.access sagt bei Netzwerkfreigaben nichts aus).
     try:
+        existing = d_fs
+        while existing not in ("", "/") and not os.path.isdir(existing):
+            existing = os.path.dirname(existing)
+        if d_fs.startswith("/media/"):
+            # Liegt der Pfad auf dem Root-Dateisystem (bei openATV ist /media
+            # ein tmpfs), ist das Laufwerk bzw. die Freigabe nicht eingebunden.
+            # Anlegen wuerde dann in den internen Speicher aufnehmen.
+            dev = os.stat(existing or "/").st_dev
+            if dev in (os.stat("/").st_dev, os.stat("/media").st_dev):
+                return False
         if not os.path.isdir(d_fs):
             os.makedirs(d_fs)
-        return d_fs
-    except Exception:
-        pass
+        test_file = os.path.join(d_fs, ".sa_write_test")
+        with open(test_file, "wb") as f:
+            f.write(b"1")
+        os.remove(test_file)
+        return True
+    except Exception as e:
+        _dbg("Aufnahme-Ordner nicht nutzbar: %s (%s)" % (_u(d_fs), _u(str(e))))
+        return False
+
+
+def _recording_dir_usable(d_fs):
+    # Eine nicht erreichbare Freigabe kann Dateizugriffe minutenlang
+    # blockieren, deshalb mit Zeitlimit in einem eigenen Thread.
+    result = []
+    t = threading.Thread(target=lambda: result.append(_prepare_recording_dir(d_fs)))
+    t.daemon = True
+    t.start()
+    t.join(_DIR_CHECK_TIMEOUT)
+    return bool(result and result[0])
+
+
+def _get_recording_dir(preferred=""):
+    """Liefert (Ordner, nicht nutzbarer Wunschordner oder ""). Reihenfolge:
+    Ordner des Timers, Ordner aus den Einstellungen, Standardordner.
+    Nicht im GUI-Thread aufrufen."""
+    default = _fs_path(RECORDING_DIR)
+    failed  = ""
+    for d in (preferred, _get_setting("recording_dir", RECORDING_DIR)):
+        d_fs = _fs_path(d).rstrip("/\\") if d else ""
+        if not d_fs or d_fs == failed:
+            continue
+        if d_fs == default:
+            break
+        if _recording_dir_usable(d_fs):
+            return d_fs, failed
+        failed = failed or d_fs
     try:
-        fb = _fs_path(RECORDING_DIR)
-        if not os.path.isdir(fb):
-            os.makedirs(fb)
-        return fb
+        if not os.path.isdir(default):
+            os.makedirs(default)
+        return default, failed
     except Exception:
-        return _fs_path("/media/hdd/movie")
+        return _fs_path("/media/hdd/movie"), failed
+
+
+def _recording_dir_info(rec_dir, failed_dir):
+    # Zusatzzeilen fuer die Startmeldung.
+    info = u"\n" + _u(_("Ordner: %s")) % _u(rec_dir)
+    if failed_dir:
+        info = u"\n" + _u(_("Ordner nicht erreichbar: %s")) % _u(failed_dir) + info
+    return info
 
 
 _active_recordings = []
@@ -408,7 +459,7 @@ def _start_recording(item, duration_seconds):
         return
     name       = item.get("name", "Aufnahme")
     user_agent = item.get("user_agent", "")
-    t = threading.Thread(target=_start_recording_bg, args=(url, name, user_agent, duration_seconds, None))
+    t = threading.Thread(target=_start_recording_bg, args=(url, name, user_agent, duration_seconds, None, ""))
     t.daemon = True
     t.start()
 
@@ -421,12 +472,13 @@ def _start_recording_from_timer(timer):
     t = threading.Thread(target=_start_recording_bg, args=(
         timer.get("url", ""), timer.get("name", "Aufnahme"),
         timer.get("user_agent", ""), timer.get("duration"), timer.get("id"),
+        timer.get("directory", ""),
     ))
     t.daemon = True
     t.start()
 
 
-def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
+def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id, directory):
     # Standortspezifische Resolver sind Netzwerkaufrufe (siehe _play_item_bg)
     # - laufen deshalb hier im Hintergrundthread, bevor HLSRecorder (das
     # selbst nochmal einen eigenen Thread fuer die Aufnahmeschleife startet)
@@ -435,7 +487,8 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
     url = _resolve_special_url(url, prefer_bq)
 
     if _has_native_recording():
-        _start_native_recording(url, name, user_agent, duration_seconds, timer_id)
+        rec_dir, failed_dir = _get_recording_dir(directory)
+        _start_native_recording(url, name, user_agent, duration_seconds, timer_id, rec_dir, failed_dir)
         return
 
     url_check = url.decode("utf-8", "replace") if isinstance(url, bytes) else url
@@ -451,7 +504,7 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
             _show_unsupported()
         return
 
-    rec_dir = _get_recording_dir()
+    rec_dir, failed_dir = _get_recording_dir(directory)
 
     def _on_finished(rec, *args):
         _on_recording_finished(rec, *args)
@@ -473,7 +526,8 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
         if _session:
             from Screens.MessageBox import MessageBox as _MB
             dur_str = format_duration(duration_seconds) if duration_seconds else _("unbegrenzt")
-            _session.open(_MB, _b(_("Aufnahme gestartet:\n%s (%s)") % (_u(name), dur_str)), _MB.TYPE_INFO, timeout=4)
+            _session.open(_MB, _b(_u(_("Aufnahme gestartet:\n%s (%s)")) % (_u(name), _u(dur_str)) + _recording_dir_info(rec_dir, failed_dir)),
+                          _MB.TYPE_INFO, timeout=10 if failed_dir else 4)
     try:
         from twisted.internet import reactor
         reactor.callFromThread(_show_started)
@@ -481,7 +535,7 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
         _show_started()
 
 
-def _start_native_recording(url, name, user_agent, duration_seconds, timer_id):
+def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, rec_dir, failed_dir):
     import time as _time
     begin = int(_time.time())
     end   = begin + (duration_seconds if duration_seconds else 14400)
@@ -509,12 +563,13 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id):
             ref = eServiceReference(5002, 0, ref_url)
             ref.setName(ref_name)
             entry = RecordTimerEntry(ServiceReference(ref), begin, end, timer_name_bytes, _b(""), None)
-            entry.dirname = _get_recording_dir() + "/"
+            entry.dirname = rec_dir + "/"
             NavigationInstance.instance.RecordTimer.record(entry)
             _dbg("Native Aufnahme gestartet: %s" % _u(name))
             if _session:
                 from Screens.MessageBox import MessageBox as _MB
-                _session.open(_MB, _b(_("Aufnahme gestartet")), _MB.TYPE_INFO, timeout=4)
+                _session.open(_MB, _b(_u(_("Aufnahme gestartet")) + _recording_dir_info(rec_dir, failed_dir)),
+                              _MB.TYPE_INFO, timeout=10 if failed_dir else 4)
             if timer_id:
                 try:
                     _streams.update_recording_timer_status(timer_id, "running")
@@ -1668,8 +1723,8 @@ def _open_native_timer_editor(session, item):
     # Nutzt Enigma2s eingebauten Timer-Editor NUR als Eingabemaske fuer
     # Start-/Endzeit (native Datum/Uhrzeit-Spinner, viel angenehmer per
     # Fernbedienung als Texteingabe). Der editierte Eintrag wird NICHT
-    # selbst als nativer Timer registriert - wir lesen nur begin/end aus
-    # dem Ergebnis aus und legen daraus ganz normal einen eigenen
+    # selbst als nativer Timer registriert - wir lesen nur begin/end und den
+    # Speicherort aus dem Ergebnis aus und legen daraus ganz normal einen eigenen
     # recording_timer an (wie auch das WebIF es tut), inkl. Wecktimer.
     try:
         from Screens.TimerEntry import TimerEntry
@@ -1690,15 +1745,38 @@ def _open_native_timer_editor(session, item):
         begin = int(_time.time()) + 3600
         end   = begin + 3600
         draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None, justplay=True)
+        # Vorbelegung fuer das Feld "Speicherort". Gespeichert wird der Ordner
+        # nur, wenn er im Dialog geaendert wurde, sonst gilt die Einstellung.
+        preset = _fs_path(_get_setting("recording_dir", RECORDING_DIR) or RECORDING_DIR).rstrip("/\\") + "/"
+        draft.dirname = preset
+
+        # Der Dialog merkt sich den Ordner als zuletzt benutzten Timer-Ordner.
+        # Das soll normale TV-Timer nicht beeinflussen.
+        last_dir_cfg = last_dir = None
+        try:
+            from Components.config import config
+            last_dir_cfg = config.movielist.last_timer_videodir
+            last_dir     = last_dir_cfg.value
+        except Exception:
+            pass
 
         def on_edited(answer):
+            if last_dir_cfg is not None and last_dir_cfg.value != last_dir:
+                try:
+                    last_dir_cfg.value = last_dir
+                    last_dir_cfg.save()
+                except Exception:
+                    pass
             if not answer or not answer[0]:
                 return
             entry = answer[1]
+            chosen = _fs_path(getattr(entry, "dirname", None) or "").rstrip("/\\")
+            if chosen == preset.rstrip("/\\"):
+                chosen = ""
             timer = _streams.add_recording_timer(
                 item.get("name", "Aufnahme"), item.get("url", ""),
                 entry.begin, item.get("user_agent", ""),
-                max(60, entry.end - entry.begin),
+                max(60, entry.end - entry.begin), _u(chosen),
             )
             _register_wakeup_timer(timer["id"], timer["name"], timer["start_time"])
 

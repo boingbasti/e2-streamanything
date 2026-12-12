@@ -808,3 +808,9 @@ msgstr "New folder name:"
 
 msgid "Fehlende Parameter"
 msgstr "Missing parameters"
+
+msgid "Ordner: %s"
+msgstr "Folder: %s"
+
+msgid "Ordner nicht erreichbar: %s"
+msgstr "Folder niedostępny: %s"
