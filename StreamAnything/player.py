@@ -1233,6 +1233,51 @@ def _resolve_recording_targets(master_url, user_agent=""):
         return master_url, None
 
 
+def _first_pts(data):
+    """Kleinster Zeitstempel (90 kHz) eines Segments oder None. Unterstuetzt
+    MPEG-TS sowie rohes AAC/MP3 mit dem in HLS vorgeschriebenen ID3-Tag."""
+    import struct
+    marker = b"com.apple.streaming.transportStreamTimestamp\x00"
+    if data[:3] == b"ID3":
+        pos = data.find(marker, 0, 4096)
+        if pos < 0:
+            return None
+        raw = data[pos + len(marker):pos + len(marker) + 8]
+        return struct.unpack(">Q", raw)[0] & 0x1FFFFFFFF if len(raw) == 8 else None
+    best = None
+    buf  = bytearray(data)
+    if not buf or buf[0] != 0x47:
+        return None
+    for pos in range(0, len(buf) - 187, 188):
+        if buf[pos] != 0x47 or not buf[pos + 1] & 0x40 or not buf[pos + 3] & 0x10:
+            continue
+        p = pos + 4
+        if buf[pos + 3] & 0x20:
+            p += 1 + buf[p]
+        if p + 14 > pos + 188 or buf[p] or buf[p + 1] or buf[p + 2] != 1:
+            continue
+        sid = buf[p + 3]
+        if not (0xC0 <= sid <= 0xEF or sid == 0xBD) or not buf[p + 7] & 0x80:
+            continue
+        pts = (((buf[p + 9] >> 1) & 7) << 30 | buf[p + 10] << 22 | (buf[p + 11] >> 1) << 15 |
+               buf[p + 12] << 7 | buf[p + 13] >> 1)
+        if best is None or pts < best:
+            best = pts
+    return best
+
+
+def _pts_diff(video_pts, audio_pts):
+    # Sekunden, um die der Ton spaeter beginnt als das Bild. Unplausible Werte
+    # (Spuren ohne gemeinsame Zeitbasis) werden ignoriert.
+    if video_pts is None or audio_pts is None:
+        return 0.0
+    diff = (audio_pts - video_pts) & 0x1FFFFFFFF
+    if diff > 0xFFFFFFFF:
+        diff -= 0x200000000
+    diff = diff / 90000.0
+    return diff if abs(diff) < 60 else 0.0
+
+
 class HLSRecorder(object):
     """Nimmt einen Live-HLS-Stream segmentweise auf: Media-Playlist alle paar
     Sekunden neu laden, neue Segmente per HTTP GET roh ans Ende der
@@ -1242,13 +1287,14 @@ class HLSRecorder(object):
     bewusst vereinfacht/sequenziell statt Thread-Pool, weil Live-Pacing
     (ein Segment alle paar Sekunden) das nicht braucht.
 
-    Hat KEIN bekanntes Ende wie ein VOD-Download - laeuft bis duration
-    erreicht ist oder cancel() aufgerufen wird. Falls die Quelle Audio als
+    Hat KEIN bekanntes Ende wie ein VOD-Download - laeuft bis die Dauer
+    aufgenommen ist oder cancel() aufgerufen wird. Falls die Quelle Audio als
     separaten #EXT-X-MEDIA-Track ausliefert (z.B. MagentaMusik-Live), werden
     Video und Audio in zwei Temp-Dateien aufgenommen und am Ende per ffmpeg
-    (Stream-Copy, kein Reencoding) zu einer Datei gemuxt - genau wie beim
-    bestehenden VOD-Downloader in den Schwesterprojekten. Schlaegt das Muxen
-    fehl, bleiben die beiden Teildateien erhalten statt Daten zu verlieren.
+    (Stream-Copy, kein Reencoding) zu einer Datei gemuxt. Damit beide synchron
+    bleiben, werden zusammengehoerige Segmente immer paarweise geschrieben
+    oder paarweise ausgelassen. Schlaegt das Muxen fehl, bleiben die beiden
+    Teildateien erhalten statt Daten zu verlieren.
     """
 
     def __init__(self, url, title, save_dir, user_agent="", duration=None,
@@ -1295,12 +1341,17 @@ class HLSRecorder(object):
                 return
             time.sleep(0.5)
 
-    def _mux(self, video_path, audio_path, out_path):
+    def _mux(self, video_path, audio_path, out_path, audio_offset=0.0):
         import subprocess
         try:
             ffmpeg_bin = "/usr/bin/ffmpeg" if os.path.exists("/usr/bin/ffmpeg") else "ffmpeg"
-            cmd = [ffmpeg_bin, "-y", "-i", video_path, "-i", audio_path,
-                  "-c", "copy", "-map", "0:v:0", "-map", "1:a:0", out_path]
+            # dts_delta_threshold: Luecken durch ausgelassene Segmente in beiden
+            # Spuren schliessen. Rohes AAC hat keine Zeitstempel, dort sind sie
+            # immer geschlossen - im Video bliebe die Luecke sonst stehen.
+            cmd = [ffmpeg_bin, "-y", "-dts_delta_threshold", "1", "-i", video_path]
+            if abs(audio_offset) >= 0.01:
+                cmd += ["-itsoffset", "%.3f" % audio_offset]
+            cmd += ["-i", audio_path, "-c", "copy", "-map", "0:v:0", "-map", "1:a:0", out_path]
             devnull = open(os.devnull, "wb")
             rc = subprocess.call(cmd, stdout=devnull, stderr=devnull)
             devnull.close()
@@ -1315,124 +1366,197 @@ class HLSRecorder(object):
             _dbg("HLSRecorder Muxing fehlgeschlagen: %s" % e)
         return False
 
-    def _run(self):
-        f_video = None
-        f_audio = None
+    def _load_playlist(self, track):
+        # Laedt die Media-Playlist neu. Rueckgabe False bei Fehler.
+        import re
         try:
-            import re
+            resp = self._urlopen(track["url"])
+            track["base"] = resp.geturl()
+            text = resp.read().decode("utf-8", "replace")
+            track["errors"] = 0
+        except Exception:
+            track["errors"] += 1
+            if track["errors"] >= 5:
+                raise Exception("Playlist wiederholt nicht erreichbar")
+            return False
+
+        if re.search(r"#EXT-X-KEY:(?!METHOD=NONE)", text):
+            raise Exception("Verschluesselte Segmente werden nicht unterstuetzt")
+
+        m = re.search(r"#EXT-X-TARGETDURATION:(\d+)", text)
+        track["target"] = max(1, int(m.group(1))) if m else 6
+        m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text)
+        track["first"] = int(m.group(1)) if m else 0
+        track["ended"] = "#EXT-X-ENDLIST" in text
+
+        # Nur (URI, Dauer) sammeln und erst beim Laden aufloesen: Playlists mit
+        # langem Rueckspulfenster haben ueber 10000 Eintraege.
+        segments = []
+        seg_dur  = float(track["target"])
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("#EXTINF:"):
+                try:
+                    seg_dur = float(line[8:].split(",")[0])
+                except ValueError:
+                    pass
+            elif line and not line.startswith("#"):
+                segments.append((line, seg_dur))
+        track["segments"] = segments
+        return True
+
+    def _urlopen(self, url):
+        try:
+            from urllib2 import urlopen, Request
+        except ImportError:
+            from urllib.request import urlopen, Request
+        return urlopen(Request(url, headers={"User-Agent": self._user_agent or "Mozilla/5.0"}), timeout=10)
+
+    def _load_segment(self, track, num):
+        try:
+            from urlparse import urljoin
+        except ImportError:
+            from urllib.parse import urljoin
+        uri = track["segments"][num - track["first"]][0]
+        for attempt in range(3):
+            if self._cancelled:
+                return None
+            try:
+                data = self._urlopen(urljoin(track["base"], uri)).read()
+                if data:
+                    return data
+            except Exception as e:
+                _dbg("HLSRecorder Segment %d, Versuch %d: %s" % (num, attempt + 1, e))
+            self._wait(1)
+        return None
+
+    @staticmethod
+    def _make_groups(tracks):
+        # Spuren einer Gruppe werden im Gleichschritt aufgenommen. "shift" ist
+        # der Abstand der Segmentnummern zur ersten Spur der Gruppe.
+        for t in tracks:
+            t["shift"] = 0
+        if len(tracks) == 1:
+            return [{"tracks": tracks, "next": -1, "rounds": 0, "recorded": 0.0, "stop_at": None}]
+
+        def avg(t):
+            tail = t["segments"][-20:]
+            return sum(d for _uri, d in tail) / len(tail)
+
+        video, audio = tracks
+        if abs(avg(video) - avg(audio)) <= 0.1 * avg(video):
+            diff = (audio["first"] + len(audio["segments"])) - (video["first"] + len(video["segments"]))
+            # Kleine Abweichung = eine Playlist ist schon ein Segment weiter,
+            # grosse Abweichung = die Spuren sind verschieden nummeriert.
+            if abs(diff) > 3:
+                audio["shift"] = diff
+            return [{"tracks": tracks, "next": -1, "rounds": 0, "recorded": 0.0, "stop_at": None}]
+        # Unterschiedlich lange Segmente: getrennt aufnehmen.
+        return [{"tracks": [t], "next": -1, "rounds": 0, "recorded": 0.0, "stop_at": None} for t in tracks]
+
+    def _record_group(self, group):
+        # Haengt alle neuen Segmente der Gruppe an. Rueckgabe True = fertig.
+        tracks = group["tracks"]
+        first  = max(t["first"] - t["shift"] for t in tracks)
+        edge   = min(t["first"] - t["shift"] + len(t["segments"]) for t in tracks)  # exklusiv
+
+        if edge <= first:
+            return all(t["ended"] for t in tracks)
+        if group["next"] < 0 or group["next"] > edge + 5:
+            # Live-Einstieg am aktuellen Rand, nicht am Anfang des Puffers.
+            # Ebenso, wenn die Quelle ihre Nummerierung neu begonnen hat.
+            group["next"] = edge - 1
+        elif group["next"] < first:
+            _dbg("HLSRecorder: %d Segmente nicht mehr verfuegbar" % (first - group["next"]))
+            group["next"] = first
+
+        if self.duration and group["stop_at"] is None and self.elapsed() >= self.duration:
+            # Zeit ist um: nur noch laden, was bis jetzt gesendet wurde.
+            group["stop_at"] = edge
+
+        while group["next"] < edge:
+            if self._cancelled:
+                return True
+            num = group["next"]
+            if group["stop_at"] is not None and num >= group["stop_at"]:
+                return True
+
+            parts = []
+            for t in tracks:
+                data = self._load_segment(t, num + t["shift"])
+                if data is None:
+                    break
+                parts.append(data)
+            if self._cancelled and len(parts) < len(tracks):
+                return True
+            if len(parts) < len(tracks):
+                # Beim naechsten Durchlauf erneut versuchen, erst danach fuer
+                # alle Spuren gemeinsam auslassen.
+                group["rounds"] += 1
+                if group["rounds"] < 3:
+                    return False
+                _dbg("HLSRecorder: Segment %d ausgelassen" % num)
+            else:
+                for t, data in zip(tracks, parts):
+                    if t["pts"] is None and not t["written"]:
+                        t["pts"] = _first_pts(data)
+                    t["file"].write(data)
+                    t["file"].flush()
+                    t["written"] += 1
+                    self._downloaded += len(data)
+                    self._segs_done  += 1
+                t = tracks[0]
+                group["recorded"] += t["segments"][num + t["shift"] - t["first"]][1]
+                if self.on_progress:
+                    try:
+                        self.on_progress(self)
+                    except Exception:
+                        pass
+            group["rounds"] = 0
+            group["next"]   = num + 1
+            if self.duration and group["recorded"] >= self.duration:
+                return True
+
+        if group["stop_at"] is not None:
+            return True
+        return all(t["ended"] for t in tracks)
+
+    def _run(self):
+        tracks = []
+        try:
             import time
-            try:
-                from urllib2 import urlopen, Request
-            except ImportError:
-                from urllib.request import urlopen, Request
-            try:
-                from urlparse import urljoin
-            except ImportError:
-                from urllib.parse import urljoin
 
             if not self._url.lower().split("?")[0].endswith(".m3u8"):
                 raise Exception("Aufnahme wird aktuell nur für HLS (.m3u8) Streams unterstützt")
 
             self._started_at = time.time()
-            headers = {"User-Agent": self._user_agent or "Mozilla/5.0"}
 
             video_url, audio_url = _resolve_recording_targets(self._url, self._user_agent)
 
-            video_path = self.filepath
-            audio_path = None
+            paths = [self.filepath]
             if audio_url:
-                base = self.filepath[:-3] if self.filepath.endswith(".ts") else self.filepath
-                video_path = base + ".video.ts"
-                audio_path = base + ".audio.ts"
+                base  = self.filepath[:-3] if self.filepath.endswith(".ts") else self.filepath
+                paths = [base + ".video.ts", base + ".audio.ts"]
+            for url, path in zip((video_url, audio_url), paths):
+                tracks.append({"url": url, "file": open(path, "wb"), "errors": 0, "target": 6,
+                               "written": 0, "pts": None, "segments": []})
 
-            f_video = open(video_path, "wb")
-            f_audio = open(audio_path, "wb") if audio_path else None
+            failure = None
+            try:
+                self._record(tracks)
+            except Exception as e:
+                failure = e
+            for t in tracks:
+                t["file"].close()
 
-            video_state = {"seq": -1, "errors": 0}
-            audio_state = {"seq": -1, "errors": 0}
-
-            def fetch_segments(url, f, state):
-                # Laedt eine Media-Playlist neu, haengt neue Segmente roh an
-                # f an. Rueckgabe: (reload_pause_sekunden, ist_zu_ende).
-                try:
-                    resp = urlopen(Request(url, headers=headers), timeout=10)
-                    effective_url = resp.geturl()
-                    text = resp.read().decode("utf-8", "replace")
-                    state["errors"] = 0
-                except Exception:
-                    state["errors"] += 1
-                    if state["errors"] >= 5:
-                        raise Exception("Playlist wiederholt nicht erreichbar")
-                    return 5, False
-
-                if re.search(r"#EXT-X-KEY:(?!METHOD=NONE)", text):
-                    raise Exception("Verschluesselte Segmente werden nicht unterstuetzt")
-
-                target_duration = 6
-                m = re.search(r"#EXT-X-TARGETDURATION:(\d+)", text)
-                if m:
-                    target_duration = max(1, int(m.group(1)))
-
-                media_sequence = 0
-                m = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text)
-                if m:
-                    media_sequence = int(m.group(1))
-
-                segments = []
-                seq_num = media_sequence
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    segments.append((seq_num, urljoin(effective_url, line)))
-                    seq_num += 1
-
-                if state["seq"] < 0:
-                    # Live-Einstieg am aktuellen Rand, nicht am Anfang des
-                    # (ohnehin nur ~30-60s umfassenden) Sliding-Window-Puffers.
-                    state["seq"] = segments[-1][0] if segments else 0
-
-                for num, seg_url in [s for s in segments if s[0] >= state["seq"]]:
-                    if self._cancelled:
-                        break
-                    try:
-                        seg_data = urlopen(Request(seg_url, headers=headers), timeout=10).read()
-                    except Exception:
-                        continue
-                    f.write(seg_data)
-                    f.flush()
-                    self._downloaded += len(seg_data)
-                    self._segs_done  += 1
-                    state["seq"] = num + 1
-                    if self.on_progress:
-                        try:
-                            self.on_progress(self)
-                        except Exception:
-                            pass
-                    if self.duration and self.elapsed() >= self.duration:
-                        self._cancelled = True
-                        break
-
-                return target_duration, ("#EXT-X-ENDLIST" in text)
-
-            while not self._cancelled:
-                v_reload, v_end = fetch_segments(video_url, f_video, video_state)
-                a_reload, a_end = (v_reload, True)
-                if f_audio:
-                    a_reload, a_end = fetch_segments(audio_url, f_audio, audio_state)
-
-                if self._cancelled or (v_end and a_end):
-                    break
-                if self.duration and self.elapsed() >= self.duration:
-                    break
-                self._wait(min(v_reload, a_reload))
-
-            f_video.close(); f_video = None
-            if f_audio:
-                f_audio.close(); f_audio = None
-
-            if audio_path:
-                self._mux(video_path, audio_path, self.filepath)
+            # Auch nach einem Abbruch muxen, damit das bisher Aufgenommene
+            # abspielbar ist.
+            if audio_url and all(t["written"] for t in tracks):
+                offset = _pts_diff(tracks[0]["pts"], tracks[1]["pts"])
+                _dbg("HLSRecorder: Tonversatz %.3f s" % offset)
+                self._mux(paths[0], paths[1], self.filepath, offset)
+            if failure is not None:
+                raise failure
 
             if self.on_done:
                 try:
@@ -1447,7 +1571,29 @@ class HLSRecorder(object):
                 except Exception:
                     pass
         finally:
-            if f_video:
-                f_video.close()
-            if f_audio:
-                f_audio.close()
+            for t in tracks:
+                t["file"].close()
+
+    def _record(self, tracks):
+        import time
+        groups = None
+        while not self._cancelled:
+            started = time.time()
+            loaded  = [self._load_playlist(t) for t in tracks]
+            if not all(loaded):
+                if self.duration and self.elapsed() >= self.duration + 60:
+                    return
+                self._wait(5)
+                continue
+            if groups is None and all(t["segments"] for t in tracks):
+                groups = self._make_groups(tracks)
+            if groups is not None:
+                groups = [g for g in groups if not self._record_group(g)]
+                if not groups:
+                    return
+            elif all(t["ended"] for t in tracks) or (self.duration and self.elapsed() >= self.duration):
+                return
+            # Die Ladezeit zaehlt mit, sonst faellt die Aufnahme immer weiter
+            # hinter den Livestream zurueck.
+            pause = min(t["target"] for t in tracks) - (time.time() - started)
+            self._wait(max(0.5, pause))
