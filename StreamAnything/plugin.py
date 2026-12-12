@@ -468,6 +468,8 @@ def _start_recording_from_timer(timer):
     # Vom Scheduler (_check_recording_timers) zur geplanten Zeit aufgerufen.
     # timer_id wird durchgereicht, damit beim Abschluss der recording_timers-
     # Eintrag im WebIF korrekt auf done/error gesetzt werden kann.
+    import time as _time
+    _timer_launched[timer.get("id")] = _time.time()
     _streams.update_recording_timer_status(timer.get("id"), "running")
     t = threading.Thread(target=_start_recording_bg, args=(
         timer.get("url", ""), timer.get("name", "Aufnahme"),
@@ -510,7 +512,13 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id, direc
         _on_recording_finished(rec, *args)
         if timer_id:
             try:
-                _streams.update_recording_timer_status(timer_id, "error" if args else "done")
+                if args:
+                    status = "error"
+                elif duration_seconds and rec._cancelled:
+                    status = "cancelled"
+                else:
+                    status = "done"
+                _streams.update_recording_timer_status(timer_id, status)
             except Exception:
                 pass
 
@@ -518,6 +526,7 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id, direc
         url, name, rec_dir, user_agent=user_agent, duration=duration_seconds,
         on_done=_on_finished, on_error=_on_finished,
     )
+    rec.timer_id = timer_id
     with _recordings_lock:
         _active_recordings.append(rec)
     rec.start()
@@ -577,6 +586,14 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, r
                     pass
         except Exception as e:
             _dbg("Native Aufnahme fehlgeschlagen: %s" % e)
+            if timer_id:
+                try:
+                    _streams.update_recording_timer_status(timer_id, "error")
+                except Exception:
+                    pass
+            if _session:
+                from Screens.MessageBox import MessageBox as _MB
+                _session.open(_MB, _b(_u(_("Aufnahme nicht möglich: ")) + _u(str(e))), _MB.TYPE_ERROR, timeout=8)
 
     try:
         from twisted.internet import reactor
@@ -757,9 +774,57 @@ _scheduler_timer = None
 _TIMER_LATE_GRACE_SECONDS = 600  # mehr als 10min zu spaet -> Box war vermutlich aus, nicht mehr sinnvoll starten
 
 
+# Startzeitpunkte der in dieser Sitzung ausgeloesten Timer. Zwischen Ausloesen
+# und tatsaechlichem Aufnahmebeginn liegen Netzwerkzugriffe und Ordnerpruefung.
+_timer_launched = {}
+_TIMER_LAUNCH_GRACE_SECONDS = 180
+
+
+def _native_timer_active(timer, now):
+    import NavigationInstance
+    name  = _u(_SA_REC_PREFIX) + _u(timer.get("name", ""))
+    start = timer.get("start_time", 0)
+    for entry in list(NavigationInstance.instance.RecordTimer.timer_list):
+        if (entry.name and _u(entry.name) == name and not entry.disabled and entry.end > now and
+                start - 60 <= entry.begin <= start + _TIMER_LATE_GRACE_SECONDS + _TIMER_LAUNCH_GRACE_SECONDS):
+            return True
+    return False
+
+
+def _update_running_timers(now):
+    # Native Aufnahmen melden ihr Ende nicht zurueck, und ein GUI-Neustart
+    # beendet den eigenen Recorder ohne Meldung. Deshalb hier abgleichen,
+    # ob zu jedem laufenden Timer noch eine Aufnahme existiert.
+    if not _wakeup_reregistered:
+        return  # kurz nach dem GUI-Start ist die Timerliste evtl. noch leer
+    own = [getattr(rec, "timer_id", None) for rec in _get_active_recordings()]
+    for t in list(_streams.get_recording_timers()):
+        tid = t.get("id")
+        if t.get("status") != "running" or tid in own:
+            continue
+        if now - _timer_launched.get(tid, 0) < _TIMER_LAUNCH_GRACE_SECONDS:
+            continue
+        if _native_timer_active(t, now):
+            continue
+        duration = t.get("duration")
+        if now >= t.get("start_time", 0) + (duration or 0):
+            status = "done"
+        elif _has_native_recording():
+            status = "cancelled"  # Eintrag wurde vorzeitig beendet oder geloescht
+        else:
+            status = "error"      # eigener Recorder wurde durch GUI-Neustart beendet
+        _timer_launched.pop(tid, None)
+        _streams.update_recording_timer_status(tid, status)
+        _dbg("Timer-Status: %s -> %s" % (_u(t.get("name", "")), status))
+
+
 def _check_recording_timers():
     import time as _time
     now = _time.time()
+    try:
+        _update_running_timers(now)
+    except Exception as e:
+        _dbg("Timer-Abgleich fehlgeschlagen: %s" % e)
     for t in _get_valid_pending_timers():
         start = t.get("start_time", 0)
         if now < start:
@@ -1742,9 +1807,11 @@ def _open_native_timer_editor(session, item):
         ref.setName(_b("StreamAnything"))
 
         name  = item.get("name", "Aufnahme")
-        begin = int(_time.time()) + 3600
+        # Nur wenige Minuten Vorlauf: eine Stunde wuerde das Datum ab 23 Uhr
+        # auf den naechsten Tag setzen, was beim Aendern der Uhrzeit untergeht.
+        begin = (int(_time.time()) // 60 + 5) * 60
         end   = begin + 3600
-        draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None, justplay=True)
+        draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None)
         # Vorbelegung fuer das Feld "Speicherort". Gespeichert wird der Ordner
         # nur, wenn er im Dialog geaendert wurde, sonst gilt die Einstellung.
         preset = _fs_path(_get_setting("recording_dir", RECORDING_DIR) or RECORDING_DIR).rstrip("/\\") + "/"
