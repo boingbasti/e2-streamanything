@@ -814,3 +814,6 @@ msgstr "Folder: %s"
 
 msgid "Ordner nicht erreichbar: %s"
 msgstr "Folder niedostępny: %s"
+
+msgid "Enigma2 hat den Timer abgelehnt"
+msgstr "Enigma2 odrzuciła timer"

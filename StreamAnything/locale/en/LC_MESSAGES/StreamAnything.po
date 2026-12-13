@@ -606,3 +606,6 @@ msgstr "Folder: %s"
 
 msgid "Ordner nicht erreichbar: %s"
 msgstr "Folder not available: %s"
+
+msgid "Enigma2 hat den Timer abgelehnt"
+msgstr "Enigma2 rejected the timer"

@@ -579,9 +579,22 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, r
                 ref_name = name_bytes
             ref = eServiceReference(5002, 0, ref_url)
             ref.setName(ref_name)
-            entry = RecordTimerEntry(ServiceReference(ref), begin, end, timer_name_bytes, _b(""), None)
+            rt = NavigationInstance.instance.RecordTimer
+            # Enigma2 verwirft Timer mit gleicher Startsekunde und gleicher
+            # Service-Kennung als doppelt, ohne die URL zu vergleichen. Bei
+            # Streams ist die Kennung immer 0, deshalb sekundenweise ausweichen.
+            others = [t.begin for t in rt.timer_list if t.service_ref.ref.getPath() != ref.getPath()]
+            shift  = 0
+            while begin + shift in others:
+                shift += 1
+            entry = RecordTimerEntry(ServiceReference(ref), begin + shift, end + shift, timer_name_bytes, _b(""), None)
             entry.dirname = rec_dir + "/"
-            NavigationInstance.instance.RecordTimer.record(entry)
+            # ignoreTSC: ein Stream belegt keinen Tuner, ein gemeldeter Tuner-
+            # Konflikt ist hier ohne Bedeutung. record() lehnt sonst ohne
+            # Ausnahme ab, deshalb danach pruefen, ob der Timer existiert.
+            rt.record(entry, ignoreTSC=True)
+            if entry not in rt.timer_list and entry not in rt.processed_timers:
+                raise Exception(_b(_("Enigma2 hat den Timer abgelehnt")))
             _dbg("Native Aufnahme gestartet: %s" % _u(name))
             if _session:
                 from Screens.MessageBox import MessageBox as _MB
