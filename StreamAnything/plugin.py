@@ -461,6 +461,72 @@ def _get_active_recordings():
         return list(_active_recordings)
 
 
+def _recording_job(rec):
+    # Stellvertreter fuer eine Aufnahme des eigenen Recorders in Enigma2s
+    # Liste der Hintergrundaufgaben. Wird nur angezeigt, nie ausgefuehrt.
+    job = getattr(rec, "_e2_job", None)
+    if job is None:
+        from Components.Task import Job
+
+        class _RecordingJob(Job):
+            @property
+            def progress(self):
+                if not rec.duration:
+                    return 0
+                return max(0, min(100, int(100 * rec.elapsed() / rec.duration)))
+
+            def abort(self, *args, **kwargs):
+                rec.cancel()
+
+            cancel = abort
+
+        job = _RecordingJob(_b(_u(_SA_REC_PREFIX) + _u(rec.title)))
+        job.end    = 100
+        job.status = job.IN_PROGRESS
+        rec._e2_job = job
+    return job
+
+
+def _install_shutdown_guard():
+    # Enigma2 kennt Aufnahmen des eigenen Recorders nicht und wuerde die Box
+    # waehrenddessen ohne Rueckfrage ausschalten.
+    # 1. Automatisches Ausschalten fragt auch im Standby vorher den RecordTimer:
+    #    openATV nimmt fuer TV-Timer, Sleeptimer und HDMI-CEC
+    #    getStillRecording(), fuer den Zeitplaner isRecording().
+    import NavigationInstance
+    record_timer = NavigationInstance.instance.RecordTimer
+
+    def including_own(original):
+        def wrapper(*args, **kwargs):
+            return original(*args, **kwargs) or bool(_get_active_recordings())
+        return wrapper
+
+    if not getattr(record_timer, "_sa_guard", False):
+        for method in ("isRecording", "getStillRecording"):
+            if hasattr(record_timer, method):
+                setattr(record_timer, method, including_own(getattr(record_timer, method)))
+        record_timer._sa_guard = True
+
+    # 2. Beim Ausschalten von Hand werden die Hintergrundaufgaben geprueft und
+    #    eine Rueckfrage gezeigt. AddJob() scheidet aus, weil Enigma2 die
+    #    Aufgaben nacheinander abarbeitet und alle weiteren warten muessten.
+    from Components.Task import job_manager
+    if getattr(job_manager, "_sa_guard", False):
+        return
+    original = job_manager.getPendingJobs
+
+    def pending_jobs(*args, **kwargs):
+        jobs = list(original(*args, **kwargs))
+        try:
+            jobs.extend([_recording_job(rec) for rec in _get_active_recordings()])
+        except Exception as e:
+            _dbg("Aufnahmen nicht als Hintergrundaufgabe gemeldet: %r" % e)
+        return jobs
+
+    job_manager.getPendingJobs = pending_jobs
+    job_manager._sa_guard = True
+
+
 def _start_recording(item, duration_seconds):
     url = item.get("url", "")
     if not url:
@@ -615,7 +681,7 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, r
                     pass
             if _session:
                 from Screens.MessageBox import MessageBox as _MB
-                _session.open(_MB, _b(_u(_("Aufnahme nicht möglich: ")) + _u(str(e))), _MB.TYPE_ERROR, timeout=8)
+                _session.open(_MB, _b(_u(_("Aufnahme nicht möglich: ")) + _u(name) + u"\n" + _u(str(e))), _MB.TYPE_ERROR, timeout=8)
 
     try:
         from twisted.internet import reactor
@@ -636,7 +702,7 @@ def _on_recording_finished(rec, *args):
         try:
             from twisted.internet import reactor
             from Screens.MessageBox import MessageBox
-            msg = _b(_("Aufnahme nicht möglich: ") + str(args[0]))
+            msg = _b(_u(_("Aufnahme nicht möglich: ")) + _u(rec.title) + u"\n" + _u(str(args[0])))
             def _show():
                 if _session:
                     _session.open(MessageBox, msg, MessageBox.TYPE_ERROR, timeout=8)
@@ -4088,6 +4154,10 @@ def sessionstart(reason, session=None, **kwargs):
     global _session
     if reason == 0 and session is not None:
         _session = session
+        try:
+            _install_shutdown_guard()
+        except Exception as e:
+            _dbg("Schutz vor dem Ausschalten nicht aktiv: %r" % e)
 
 
 def autostart(reason, **kwargs):
