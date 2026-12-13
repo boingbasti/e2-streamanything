@@ -316,8 +316,16 @@ def _prepare_recording_dir(d_fs):
             if dev in (os.stat("/").st_dev, os.stat("/media").st_dev):
                 return False
         if not os.path.isdir(d_fs):
-            os.makedirs(d_fs)
-        test_file = os.path.join(d_fs, ".sa_write_test")
+            try:
+                os.makedirs(d_fs)
+            except OSError:
+                # Ein gleichzeitig startender Timer kann schneller gewesen sein.
+                if not os.path.isdir(d_fs):
+                    raise
+        # Eindeutiger Name, damit sich gleichzeitige Pruefungen (auch von
+        # mehreren Boxen auf derselben Freigabe) nicht die Datei loeschen.
+        import uuid
+        test_file = os.path.join(d_fs, ".sa_write_test_%s" % uuid.uuid4().hex)
         with open(test_file, "wb") as f:
             f.write(b"1")
         os.remove(test_file)
@@ -795,7 +803,8 @@ def _update_running_timers(now):
     # Native Aufnahmen melden ihr Ende nicht zurueck, und ein GUI-Neustart
     # beendet den eigenen Recorder ohne Meldung. Deshalb hier abgleichen,
     # ob zu jedem laufenden Timer noch eine Aufnahme existiert.
-    if not _wakeup_reregistered:
+    import NavigationInstance
+    if not _wakeup_reregistered or NavigationInstance.instance is None:
         return  # kurz nach dem GUI-Start ist die Timerliste evtl. noch leer
     own = [getattr(rec, "timer_id", None) for rec in _get_active_recordings()]
     for t in list(_streams.get_recording_timers()):
