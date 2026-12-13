@@ -595,6 +595,7 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, r
             rt.record(entry, ignoreTSC=True)
             if entry not in rt.timer_list and entry not in rt.processed_timers:
                 raise Exception(_b(_("Enigma2 hat den Timer abgelehnt")))
+            _native_watch.append({"entry": entry, "name": name, "timer_id": timer_id})
             _dbg("Native Aufnahme gestartet: %s" % _u(name))
             if _session:
                 from Screens.MessageBox import MessageBox as _MB
@@ -812,6 +813,75 @@ def _native_timer_active(timer, now):
     return False
 
 
+# In dieser Sitzung gestartete native Aufnahmen. Enigma2 meldet eine leer
+# gebliebene Datei nicht, deshalb wird sie nach dem Ende selbst geprueft.
+_native_watch = []
+
+
+def _native_file(entry):
+    path = getattr(entry, "Filename", None)
+    if not path:
+        return None
+    path = _fs_path(path)
+    return path if path.endswith(".ts") else path + ".ts"
+
+
+def _serviceapp_reports_failures():
+    # Neuere ServiceApp-Versionen melden gescheiterte Aufnahmen selbst.
+    try:
+        from Plugins.SystemPlugins.ServiceApp import plugin as _sa_plugin
+        return callable(getattr(_sa_plugin, "record_failed_popup", None))
+    except Exception:
+        return False
+
+
+def _finish_native_recording(timer_id, path, name):
+    # Laeuft in einem eigenen Thread, weil der Dateizugriff bei einer nicht
+    # erreichbaren Netzwerkfreigabe blockieren kann.
+    try:
+        empty = os.path.getsize(path) == 0
+    except Exception:
+        empty = False  # Datei nicht auffindbar, z.B. schon verschoben
+    _dbg("Native Aufnahme beendet: %s%s" % (_u(name), u" (leer)" if empty else u""))
+
+    def _done():
+        if timer_id:
+            _streams.update_recording_timer_status(timer_id, "error" if empty else "done")
+        if empty and _session and not _serviceapp_reports_failures():
+            from Screens.MessageBox import MessageBox as _MB
+            try:
+                _session.open(_MB, _b(_u(_("Aufnahme fehlgeschlagen, es wurden keine Daten empfangen:\n%s")) % _u(name)),
+                              _MB.TYPE_ERROR, timeout=10)
+            except Exception as e:
+                _dbg("Meldung zur leeren Aufnahme nicht angezeigt: %r" % e)
+    from twisted.internet import reactor
+    reactor.callFromThread(_done)
+
+
+def _start_finish_check(watch):
+    path = _native_file(watch["entry"])
+    if not path:
+        return False
+    t = threading.Thread(target=_finish_native_recording, args=(watch["timer_id"], path, watch["name"]))
+    t.daemon = True
+    t.start()
+    return True
+
+
+def _check_direct_recordings(now):
+    # Sofort gestartete Aufnahmen haben keinen eigenen Timer-Eintrag.
+    import NavigationInstance
+    if NavigationInstance.instance is None:
+        return
+    timer_list = NavigationInstance.instance.RecordTimer.timer_list
+    for w in list(_native_watch):
+        if w["timer_id"] or (w["entry"] in timer_list and w["entry"].end > now):
+            continue
+        _native_watch.remove(w)
+        if w["entry"].end <= now:
+            _start_finish_check(w)
+
+
 def _update_running_timers(now):
     # Native Aufnahmen melden ihr Ende nicht zurueck, und ein GUI-Neustart
     # beendet den eigenen Recorder ohne Meldung. Deshalb hier abgleichen,
@@ -824,8 +894,9 @@ def _update_running_timers(now):
         tid = t.get("id")
         if t.get("status") != "running" or tid in own:
             continue
-        if now - _timer_launched.get(tid, 0) < _TIMER_LAUNCH_GRACE_SECONDS:
-            continue
+        watch = [w for w in _native_watch if w["timer_id"] == tid]
+        if not watch and now - _timer_launched.get(tid, 0) < _TIMER_LAUNCH_GRACE_SECONDS:
+            continue  # wird noch gestartet
         if _native_timer_active(t, now):
             continue
         duration = t.get("duration")
@@ -836,6 +907,10 @@ def _update_running_timers(now):
         else:
             status = "error"      # eigener Recorder wurde durch GUI-Neustart beendet
         _timer_launched.pop(tid, None)
+        for w in watch:
+            _native_watch.remove(w)
+        if status == "done" and watch and _start_finish_check(watch[0]):
+            continue
         _streams.update_recording_timer_status(tid, status)
         _dbg("Timer-Status: %s -> %s" % (_u(t.get("name", "")), status))
 
@@ -844,6 +919,7 @@ def _check_recording_timers():
     import time as _time
     now = _time.time()
     try:
+        _check_direct_recordings(now)
         _update_running_timers(now)
     except Exception as e:
         _dbg("Timer-Abgleich fehlgeschlagen: %s" % e)
@@ -4006,6 +4082,14 @@ def main(session, **kwargs):
     session.open(StreamAnywhereScreen)
 
 
+def sessionstart(reason, session=None, **kwargs):
+    # Ohne Session koennten geplante Aufnahmen nichts melden, solange das
+    # Plugin seit dem Start noch nicht geoeffnet wurde.
+    global _session
+    if reason == 0 and session is not None:
+        _session = session
+
+
 def autostart(reason, **kwargs):
     global _autostart_timer
     if reason != 0:
@@ -4047,5 +4131,10 @@ def Plugins(**kwargs):
             name  = "StreamAnything",
             where = PluginDescriptor.WHERE_AUTOSTART,
             fnc   = autostart,
+        ),
+        PluginDescriptor(
+            name  = "StreamAnything",
+            where = PluginDescriptor.WHERE_SESSIONSTART,
+            fnc   = sessionstart,
         ),
     ]

@@ -1555,6 +1555,8 @@ class HLSRecorder(object):
                 offset = _pts_diff(tracks[0]["pts"], tracks[1]["pts"])
                 _dbg("HLSRecorder: Tonversatz %.3f s" % offset)
                 self._mux(paths[0], paths[1], self.filepath, offset)
+            if failure is None and not self._cancelled and not all(t["written"] for t in tracks):
+                failure = Exception("Keine Daten empfangen")
             if failure is not None:
                 raise failure
 

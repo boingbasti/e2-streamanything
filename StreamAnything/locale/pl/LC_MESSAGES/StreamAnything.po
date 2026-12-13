@@ -817,3 +817,6 @@ msgstr "Folder niedostępny: %s"
 
 msgid "Enigma2 hat den Timer abgelehnt"
 msgstr "Enigma2 odrzuciła timer"
+
+msgid "Aufnahme fehlgeschlagen, es wurden keine Daten empfangen:\n%s"
+msgstr "Nagrywanie nie powiodło się, nie odebrano danych:\n%s"
