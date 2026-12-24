@@ -326,7 +326,7 @@ def get_recording_timers():
     return get_config().get("recording_timers", [])
 
 
-def add_recording_timer(name, url, start_time, user_agent="", duration=None):
+def add_recording_timer(name, url, start_time, user_agent="", duration=None, directory=""):
     cfg = get_config()
     timer = {
         "id":         str(uuid.uuid4()),
@@ -337,6 +337,8 @@ def add_recording_timer(name, url, start_time, user_agent="", duration=None):
         "duration":   int(duration) if duration else None,
         "status":     "pending",
     }
+    if directory:
+        timer["directory"] = directory
     cfg.setdefault("recording_timers", []).append(timer)
     save_config(cfg)
     return timer

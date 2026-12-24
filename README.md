@@ -29,7 +29,7 @@ Vollständig per WebIF im Browser bedienbar – keine Fernbedienung nötig.
 - **User-Agent** – pro Stream einstellbarer HTTP-User-Agent (z. B. für streams mit Zugriffsbeschränkung)
 - **Lokaler Playlist Server** – optionaler HLS-Fix pro Stream: lädt das Master-Manifest, wählt die beste Qualitätsstufe und übergibt dem Player eine lokale Playlist; löst Audioprobleme bei bestimmten öffentlich-rechtlichen HLS-Streams. Bei [boingbasti/e2-serviceapp-vti](https://github.com/boingbasti/e2-serviceapp-vti) wird diese Option automatisch ausgeblendet, da die serviceapp die Audio-Spur direkt übernimmt
 - **Quell-Website** – optionaler Referer-Proxy pro Stream für HLS-Streams mit CDN-Hotlink-Schutz: leitet alle Anfragen über einen lokalen Proxy mit gesetztem Referer-Header weiter (Auto oder manuelle Angabe)
-- **Live-Aufnahme** – Streams im Hintergrund aufzeichnen; sofort starten oder per Timer planen; Aufnahmen über das WebIF verwalten. Mit [boingbasti/e2-serviceapp-vti](https://github.com/boingbasti/e2-serviceapp-vti) werden alle Streamtypen als echter Enigma2-Timer aufgezeichnet; ohne diese serviceapp nur HLS-Streams (.m3u8). Der Aufnahme-Ordner ist im Plugin (eigener Ordner-Browser) und im WebIF frei wählbar
+- **Live-Aufnahme** – Streams im Hintergrund aufzeichnen; sofort starten oder per Timer planen; Aufnahmen über das WebIF verwalten. Mit [boingbasti/e2-serviceapp-vti](https://github.com/boingbasti/e2-serviceapp-vti) (VTi) werden alle Streamtypen als echter Enigma2-Timer aufgezeichnet; ohne diese serviceapp nimmt das Plugin HLS-Streams (.m3u8) selbst auf, Bild und Ton synchron. Liefert ein Stream Bild und Ton getrennt, fügt ffmpeg beide am Ende zu einer Datei zusammen. Geplante Aufnahmen wecken die Box aus dem Deep Standby, und die Box schaltet sich während einer Aufnahme nicht automatisch ab. Fehlgeschlagene Aufnahmen werden in der Timerliste als Fehler markiert und auf dem Bildschirm gemeldet. Der Aufnahme-Ordner ist im Plugin (eigener Ordner-Browser), im WebIF und im Timer-Dialog frei wählbar; ist er beim Start nicht erreichbar, wird in den Standardordner aufgenommen
 - **ServiceApp-Auto-Konfiguration** – optimale Einstellungen für Live-Streams werden automatisch gesetzt
 - **Bouquet-Export** – Streams und Ordner direkt als Enigma2-Bouquet in die Senderliste exportieren; Logos werden automatisch als Picons übernommen
 - **M3U-Export** – einzelne Ordner als M3U-Playlist exportieren (Button im WebIF am Ordner)
@@ -44,11 +44,7 @@ Vollständig per WebIF im Browser bedienbar – keine Fernbedienung nötig.
 
 - Enigma2 / VTi oder openATV (getestet auf VTi 15/16 mit Python 2.7 und openATV 7.6/8.0 mit Python 3.12/3.14)
 - **ServiceApp** (optional) – wird für exteplayer3 und GStreamer benötigt. Im Player-Modus "Auto" wird exteplayer3 verwendet, wenn ServiceApp installiert ist; andernfalls fällt der Player automatisch auf den Enigma2-Standard-Player zurück und der Stream startet trotzdem. Bei explizit erzwungenem "exteplayer3" oder "GStreamer" gibt es keinen Fallback – ohne ServiceApp startet kein Stream. Die Einstellung "ServiceApp auto-konfigurieren" hat nur Wirkung, wenn ServiceApp installiert ist.
-- **Aktuelle CA-Zertifikate** (empfohlen) – VTI-Installationen haben oft veraltete CA-Zertifikate, was HTTPS-Verbindungen für YouTube-Auflösung, Logo-Download und HLS-Manifest-Abruf scheitern lassen kann. Das aktuelle Paket ist im Release enthalten und kann bei Bedarf installiert werden – oder direkt über FeedPlus als Update bezogen werden:
-
-  ```sh
-  opkg install ca-certificates_20260714-r3_all.ipk
-  ```
+- **Aktuelle CA-Zertifikate** (empfohlen) – VTI-Installationen haben oft veraltete CA-Zertifikate, was HTTPS-Verbindungen für YouTube-Auflösung, Logo-Download und HLS-Manifest-Abruf scheitern lassen kann. Aktuelle Zertifikate gibt es über [Feed+](https://vuplus-support.org/wbb4/index.php?thread/150414-plugin-feed-plugin-zur-einrichtung-des-vti-zusatzfeeds/); nach dessen Installation werden sie automatisch als Update angeboten.
 
 ## Installation
 
@@ -57,7 +53,7 @@ Vollständig per WebIF im Browser bedienbar – keine Fernbedienung nötig.
 IPK-Datei auf die Box kopieren und installieren:
 
 ```sh
-opkg install enigma2-plugin-extensions-streamanything_2.1.1_all.ipk
+opkg install enigma2-plugin-extensions-streamanything_2.1.2_all.ipk
 ```
 
 Anschließend Enigma2 neu starten.

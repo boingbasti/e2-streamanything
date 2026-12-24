@@ -600,3 +600,15 @@ msgstr "New folder name:"
 # WebIF Bulk-Logo
 msgid "Fehlende Parameter"
 msgstr "Missing parameters"
+
+msgid "Ordner: %s"
+msgstr "Folder: %s"
+
+msgid "Ordner nicht erreichbar: %s"
+msgstr "Folder not available: %s"
+
+msgid "Enigma2 hat den Timer abgelehnt"
+msgstr "Enigma2 rejected the timer"
+
+msgid "Aufnahme fehlgeschlagen, es wurden keine Daten empfangen:\n%s"
+msgstr "Recording failed, no data was received:\n%s"

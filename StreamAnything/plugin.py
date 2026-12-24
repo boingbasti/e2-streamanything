@@ -298,24 +298,83 @@ def _play_item_bg(session, item, idx, items, url, on_close=None):
 RECORDING_DIR = "/media/hdd/movie/StreamAnything"
 
 
-def _get_recording_dir():
-    d = _get_setting("recording_dir", RECORDING_DIR)
-    if not d:
-        d = RECORDING_DIR
-    d_fs = _fs_path(d).rstrip("/\\")
+_DIR_CHECK_TIMEOUT = 15
+
+
+def _prepare_recording_dir(d_fs):
+    # Legt den Ordner bei Bedarf an und prueft per Testdatei, ob er wirklich
+    # beschreibbar ist (os.access sagt bei Netzwerkfreigaben nichts aus).
     try:
+        existing = d_fs
+        while existing not in ("", "/") and not os.path.isdir(existing):
+            existing = os.path.dirname(existing)
+        if d_fs.startswith("/media/"):
+            # Liegt der Pfad auf dem Root-Dateisystem (bei openATV ist /media
+            # ein tmpfs), ist das Laufwerk bzw. die Freigabe nicht eingebunden.
+            # Anlegen wuerde dann in den internen Speicher aufnehmen.
+            dev = os.stat(existing or "/").st_dev
+            if dev in (os.stat("/").st_dev, os.stat("/media").st_dev):
+                return False
         if not os.path.isdir(d_fs):
-            os.makedirs(d_fs)
-        return d_fs
-    except Exception:
-        pass
+            try:
+                os.makedirs(d_fs)
+            except OSError:
+                # Ein gleichzeitig startender Timer kann schneller gewesen sein.
+                if not os.path.isdir(d_fs):
+                    raise
+        # Eindeutiger Name, damit sich gleichzeitige Pruefungen (auch von
+        # mehreren Boxen auf derselben Freigabe) nicht die Datei loeschen.
+        import uuid
+        test_file = os.path.join(d_fs, ".sa_write_test_%s" % uuid.uuid4().hex)
+        with open(test_file, "wb") as f:
+            f.write(b"1")
+        os.remove(test_file)
+        return True
+    except Exception as e:
+        _dbg("Aufnahme-Ordner nicht nutzbar: %s (%s)" % (_u(d_fs), _u(str(e))))
+        return False
+
+
+def _recording_dir_usable(d_fs):
+    # Eine nicht erreichbare Freigabe kann Dateizugriffe minutenlang
+    # blockieren, deshalb mit Zeitlimit in einem eigenen Thread.
+    result = []
+    t = threading.Thread(target=lambda: result.append(_prepare_recording_dir(d_fs)))
+    t.daemon = True
+    t.start()
+    t.join(_DIR_CHECK_TIMEOUT)
+    return bool(result and result[0])
+
+
+def _get_recording_dir(preferred=""):
+    """Liefert (Ordner, nicht nutzbarer Wunschordner oder ""). Reihenfolge:
+    Ordner des Timers, Ordner aus den Einstellungen, Standardordner.
+    Nicht im GUI-Thread aufrufen."""
+    default = _fs_path(RECORDING_DIR)
+    failed  = ""
+    for d in (preferred, _get_setting("recording_dir", RECORDING_DIR)):
+        d_fs = _fs_path(d).rstrip("/\\") if d else ""
+        if not d_fs or d_fs == failed:
+            continue
+        if d_fs == default:
+            break
+        if _recording_dir_usable(d_fs):
+            return d_fs, failed
+        failed = failed or d_fs
     try:
-        fb = _fs_path(RECORDING_DIR)
-        if not os.path.isdir(fb):
-            os.makedirs(fb)
-        return fb
+        if not os.path.isdir(default):
+            os.makedirs(default)
+        return default, failed
     except Exception:
-        return _fs_path("/media/hdd/movie")
+        return _fs_path("/media/hdd/movie"), failed
+
+
+def _recording_dir_info(rec_dir, failed_dir):
+    # Zusatzzeilen fuer die Startmeldung.
+    info = u"\n" + _u(_("Ordner: %s")) % _u(rec_dir)
+    if failed_dir:
+        info = u"\n" + _u(_("Ordner nicht erreichbar: %s")) % _u(failed_dir) + info
+    return info
 
 
 _active_recordings = []
@@ -402,13 +461,79 @@ def _get_active_recordings():
         return list(_active_recordings)
 
 
+def _recording_job(rec):
+    # Stellvertreter fuer eine Aufnahme des eigenen Recorders in Enigma2s
+    # Liste der Hintergrundaufgaben. Wird nur angezeigt, nie ausgefuehrt.
+    job = getattr(rec, "_e2_job", None)
+    if job is None:
+        from Components.Task import Job
+
+        class _RecordingJob(Job):
+            @property
+            def progress(self):
+                if not rec.duration:
+                    return 0
+                return max(0, min(100, int(100 * rec.elapsed() / rec.duration)))
+
+            def abort(self, *args, **kwargs):
+                rec.cancel()
+
+            cancel = abort
+
+        job = _RecordingJob(_b(_u(_SA_REC_PREFIX) + _u(rec.title)))
+        job.end    = 100
+        job.status = job.IN_PROGRESS
+        rec._e2_job = job
+    return job
+
+
+def _install_shutdown_guard():
+    # Enigma2 kennt Aufnahmen des eigenen Recorders nicht und wuerde die Box
+    # waehrenddessen ohne Rueckfrage ausschalten.
+    # 1. Automatisches Ausschalten fragt auch im Standby vorher den RecordTimer:
+    #    openATV nimmt fuer TV-Timer, Sleeptimer und HDMI-CEC
+    #    getStillRecording(), fuer den Zeitplaner isRecording().
+    import NavigationInstance
+    record_timer = NavigationInstance.instance.RecordTimer
+
+    def including_own(original):
+        def wrapper(*args, **kwargs):
+            return original(*args, **kwargs) or bool(_get_active_recordings())
+        return wrapper
+
+    if not getattr(record_timer, "_sa_guard", False):
+        for method in ("isRecording", "getStillRecording"):
+            if hasattr(record_timer, method):
+                setattr(record_timer, method, including_own(getattr(record_timer, method)))
+        record_timer._sa_guard = True
+
+    # 2. Beim Ausschalten von Hand werden die Hintergrundaufgaben geprueft und
+    #    eine Rueckfrage gezeigt. AddJob() scheidet aus, weil Enigma2 die
+    #    Aufgaben nacheinander abarbeitet und alle weiteren warten muessten.
+    from Components.Task import job_manager
+    if getattr(job_manager, "_sa_guard", False):
+        return
+    original = job_manager.getPendingJobs
+
+    def pending_jobs(*args, **kwargs):
+        jobs = list(original(*args, **kwargs))
+        try:
+            jobs.extend([_recording_job(rec) for rec in _get_active_recordings()])
+        except Exception as e:
+            _dbg("Aufnahmen nicht als Hintergrundaufgabe gemeldet: %r" % e)
+        return jobs
+
+    job_manager.getPendingJobs = pending_jobs
+    job_manager._sa_guard = True
+
+
 def _start_recording(item, duration_seconds):
     url = item.get("url", "")
     if not url:
         return
     name       = item.get("name", "Aufnahme")
     user_agent = item.get("user_agent", "")
-    t = threading.Thread(target=_start_recording_bg, args=(url, name, user_agent, duration_seconds, None))
+    t = threading.Thread(target=_start_recording_bg, args=(url, name, user_agent, duration_seconds, None, ""))
     t.daemon = True
     t.start()
 
@@ -417,16 +542,19 @@ def _start_recording_from_timer(timer):
     # Vom Scheduler (_check_recording_timers) zur geplanten Zeit aufgerufen.
     # timer_id wird durchgereicht, damit beim Abschluss der recording_timers-
     # Eintrag im WebIF korrekt auf done/error gesetzt werden kann.
+    import time as _time
+    _timer_launched[timer.get("id")] = _time.time()
     _streams.update_recording_timer_status(timer.get("id"), "running")
     t = threading.Thread(target=_start_recording_bg, args=(
         timer.get("url", ""), timer.get("name", "Aufnahme"),
         timer.get("user_agent", ""), timer.get("duration"), timer.get("id"),
+        timer.get("directory", ""),
     ))
     t.daemon = True
     t.start()
 
 
-def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
+def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id, directory):
     # Standortspezifische Resolver sind Netzwerkaufrufe (siehe _play_item_bg)
     # - laufen deshalb hier im Hintergrundthread, bevor HLSRecorder (das
     # selbst nochmal einen eigenen Thread fuer die Aufnahmeschleife startet)
@@ -435,7 +563,8 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
     url = _resolve_special_url(url, prefer_bq)
 
     if _has_native_recording():
-        _start_native_recording(url, name, user_agent, duration_seconds, timer_id)
+        rec_dir, failed_dir = _get_recording_dir(directory)
+        _start_native_recording(url, name, user_agent, duration_seconds, timer_id, rec_dir, failed_dir)
         return
 
     url_check = url.decode("utf-8", "replace") if isinstance(url, bytes) else url
@@ -451,13 +580,19 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
             _show_unsupported()
         return
 
-    rec_dir = _get_recording_dir()
+    rec_dir, failed_dir = _get_recording_dir(directory)
 
     def _on_finished(rec, *args):
         _on_recording_finished(rec, *args)
         if timer_id:
             try:
-                _streams.update_recording_timer_status(timer_id, "error" if args else "done")
+                if args:
+                    status = "error"
+                elif duration_seconds and rec._cancelled:
+                    status = "cancelled"
+                else:
+                    status = "done"
+                _streams.update_recording_timer_status(timer_id, status)
             except Exception:
                 pass
 
@@ -465,6 +600,7 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
         url, name, rec_dir, user_agent=user_agent, duration=duration_seconds,
         on_done=_on_finished, on_error=_on_finished,
     )
+    rec.timer_id = timer_id
     with _recordings_lock:
         _active_recordings.append(rec)
     rec.start()
@@ -473,7 +609,8 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
         if _session:
             from Screens.MessageBox import MessageBox as _MB
             dur_str = format_duration(duration_seconds) if duration_seconds else _("unbegrenzt")
-            _session.open(_MB, _b(_("Aufnahme gestartet:\n%s (%s)") % (_u(name), dur_str)), _MB.TYPE_INFO, timeout=4)
+            _session.open(_MB, _b(_u(_("Aufnahme gestartet:\n%s (%s)")) % (_u(name), _u(dur_str)) + _recording_dir_info(rec_dir, failed_dir)),
+                          _MB.TYPE_INFO, timeout=10 if failed_dir else 4)
     try:
         from twisted.internet import reactor
         reactor.callFromThread(_show_started)
@@ -481,7 +618,7 @@ def _start_recording_bg(url, name, user_agent, duration_seconds, timer_id):
         _show_started()
 
 
-def _start_native_recording(url, name, user_agent, duration_seconds, timer_id):
+def _start_native_recording(url, name, user_agent, duration_seconds, timer_id, rec_dir, failed_dir):
     import time as _time
     begin = int(_time.time())
     end   = begin + (duration_seconds if duration_seconds else 14400)
@@ -508,13 +645,28 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id):
                 ref_name = name_bytes
             ref = eServiceReference(5002, 0, ref_url)
             ref.setName(ref_name)
-            entry = RecordTimerEntry(ServiceReference(ref), begin, end, timer_name_bytes, _b(""), None)
-            entry.dirname = _get_recording_dir() + "/"
-            NavigationInstance.instance.RecordTimer.record(entry)
+            rt = NavigationInstance.instance.RecordTimer
+            # Enigma2 verwirft Timer mit gleicher Startsekunde und gleicher
+            # Service-Kennung als doppelt, ohne die URL zu vergleichen. Bei
+            # Streams ist die Kennung immer 0, deshalb sekundenweise ausweichen.
+            others = [t.begin for t in rt.timer_list if t.service_ref.ref.getPath() != ref.getPath()]
+            shift  = 0
+            while begin + shift in others:
+                shift += 1
+            entry = RecordTimerEntry(ServiceReference(ref), begin + shift, end + shift, timer_name_bytes, _b(""), None)
+            entry.dirname = rec_dir + "/"
+            # ignoreTSC: ein Stream belegt keinen Tuner, ein gemeldeter Tuner-
+            # Konflikt ist hier ohne Bedeutung. record() lehnt sonst ohne
+            # Ausnahme ab, deshalb danach pruefen, ob der Timer existiert.
+            rt.record(entry, ignoreTSC=True)
+            if entry not in rt.timer_list and entry not in rt.processed_timers:
+                raise Exception(_b(_("Enigma2 hat den Timer abgelehnt")))
+            _native_watch.append({"entry": entry, "name": name, "timer_id": timer_id})
             _dbg("Native Aufnahme gestartet: %s" % _u(name))
             if _session:
                 from Screens.MessageBox import MessageBox as _MB
-                _session.open(_MB, _b(_("Aufnahme gestartet")), _MB.TYPE_INFO, timeout=4)
+                _session.open(_MB, _b(_u(_("Aufnahme gestartet")) + _recording_dir_info(rec_dir, failed_dir)),
+                              _MB.TYPE_INFO, timeout=10 if failed_dir else 4)
             if timer_id:
                 try:
                     _streams.update_recording_timer_status(timer_id, "running")
@@ -522,6 +674,14 @@ def _start_native_recording(url, name, user_agent, duration_seconds, timer_id):
                     pass
         except Exception as e:
             _dbg("Native Aufnahme fehlgeschlagen: %s" % e)
+            if timer_id:
+                try:
+                    _streams.update_recording_timer_status(timer_id, "error")
+                except Exception:
+                    pass
+            if _session:
+                from Screens.MessageBox import MessageBox as _MB
+                _session.open(_MB, _b(_u(_("Aufnahme nicht möglich: ")) + _u(name) + u"\n" + _u(str(e))), _MB.TYPE_ERROR, timeout=8)
 
     try:
         from twisted.internet import reactor
@@ -542,7 +702,7 @@ def _on_recording_finished(rec, *args):
         try:
             from twisted.internet import reactor
             from Screens.MessageBox import MessageBox
-            msg = _b(_("Aufnahme nicht möglich: ") + str(args[0]))
+            msg = _b(_u(_("Aufnahme nicht möglich: ")) + _u(rec.title) + u"\n" + _u(str(args[0])))
             def _show():
                 if _session:
                     _session.open(MessageBox, msg, MessageBox.TYPE_ERROR, timeout=8)
@@ -702,9 +862,133 @@ _scheduler_timer = None
 _TIMER_LATE_GRACE_SECONDS = 600  # mehr als 10min zu spaet -> Box war vermutlich aus, nicht mehr sinnvoll starten
 
 
+# Startzeitpunkte der in dieser Sitzung ausgeloesten Timer. Zwischen Ausloesen
+# und tatsaechlichem Aufnahmebeginn liegen Netzwerkzugriffe und Ordnerpruefung.
+_timer_launched = {}
+_TIMER_LAUNCH_GRACE_SECONDS = 180
+
+
+def _native_timer_active(timer, now):
+    import NavigationInstance
+    name  = _u(_SA_REC_PREFIX) + _u(timer.get("name", ""))
+    start = timer.get("start_time", 0)
+    for entry in list(NavigationInstance.instance.RecordTimer.timer_list):
+        if (entry.name and _u(entry.name) == name and not entry.disabled and entry.end > now and
+                start - 60 <= entry.begin <= start + _TIMER_LATE_GRACE_SECONDS + _TIMER_LAUNCH_GRACE_SECONDS):
+            return True
+    return False
+
+
+# In dieser Sitzung gestartete native Aufnahmen. Enigma2 meldet eine leer
+# gebliebene Datei nicht, deshalb wird sie nach dem Ende selbst geprueft.
+_native_watch = []
+
+
+def _native_file(entry):
+    path = getattr(entry, "Filename", None)
+    if not path:
+        return None
+    path = _fs_path(path)
+    return path if path.endswith(".ts") else path + ".ts"
+
+
+def _serviceapp_reports_failures():
+    # Neuere ServiceApp-Versionen melden gescheiterte Aufnahmen selbst.
+    try:
+        from Plugins.SystemPlugins.ServiceApp import plugin as _sa_plugin
+        return callable(getattr(_sa_plugin, "record_failed_popup", None))
+    except Exception:
+        return False
+
+
+def _finish_native_recording(timer_id, path, name):
+    # Laeuft in einem eigenen Thread, weil der Dateizugriff bei einer nicht
+    # erreichbaren Netzwerkfreigabe blockieren kann.
+    try:
+        empty = os.path.getsize(path) == 0
+    except Exception:
+        empty = False  # Datei nicht auffindbar, z.B. schon verschoben
+    _dbg("Native Aufnahme beendet: %s%s" % (_u(name), u" (leer)" if empty else u""))
+
+    def _done():
+        if timer_id:
+            _streams.update_recording_timer_status(timer_id, "error" if empty else "done")
+        if empty and _session and not _serviceapp_reports_failures():
+            from Screens.MessageBox import MessageBox as _MB
+            try:
+                _session.open(_MB, _b(_u(_("Aufnahme fehlgeschlagen, es wurden keine Daten empfangen:\n%s")) % _u(name)),
+                              _MB.TYPE_ERROR, timeout=10)
+            except Exception as e:
+                _dbg("Meldung zur leeren Aufnahme nicht angezeigt: %r" % e)
+    from twisted.internet import reactor
+    reactor.callFromThread(_done)
+
+
+def _start_finish_check(watch):
+    path = _native_file(watch["entry"])
+    if not path:
+        return False
+    t = threading.Thread(target=_finish_native_recording, args=(watch["timer_id"], path, watch["name"]))
+    t.daemon = True
+    t.start()
+    return True
+
+
+def _check_direct_recordings(now):
+    # Sofort gestartete Aufnahmen haben keinen eigenen Timer-Eintrag.
+    import NavigationInstance
+    if NavigationInstance.instance is None:
+        return
+    timer_list = NavigationInstance.instance.RecordTimer.timer_list
+    for w in list(_native_watch):
+        if w["timer_id"] or (w["entry"] in timer_list and w["entry"].end > now):
+            continue
+        _native_watch.remove(w)
+        if w["entry"].end <= now:
+            _start_finish_check(w)
+
+
+def _update_running_timers(now):
+    # Native Aufnahmen melden ihr Ende nicht zurueck, und ein GUI-Neustart
+    # beendet den eigenen Recorder ohne Meldung. Deshalb hier abgleichen,
+    # ob zu jedem laufenden Timer noch eine Aufnahme existiert.
+    import NavigationInstance
+    if not _wakeup_reregistered or NavigationInstance.instance is None:
+        return  # kurz nach dem GUI-Start ist die Timerliste evtl. noch leer
+    own = [getattr(rec, "timer_id", None) for rec in _get_active_recordings()]
+    for t in list(_streams.get_recording_timers()):
+        tid = t.get("id")
+        if t.get("status") != "running" or tid in own:
+            continue
+        watch = [w for w in _native_watch if w["timer_id"] == tid]
+        if not watch and now - _timer_launched.get(tid, 0) < _TIMER_LAUNCH_GRACE_SECONDS:
+            continue  # wird noch gestartet
+        if _native_timer_active(t, now):
+            continue
+        duration = t.get("duration")
+        if now >= t.get("start_time", 0) + (duration or 0):
+            status = "done"
+        elif _has_native_recording():
+            status = "cancelled"  # Eintrag wurde vorzeitig beendet oder geloescht
+        else:
+            status = "error"      # eigener Recorder wurde durch GUI-Neustart beendet
+        _timer_launched.pop(tid, None)
+        for w in watch:
+            _native_watch.remove(w)
+        if status == "done" and watch and _start_finish_check(watch[0]):
+            continue
+        _streams.update_recording_timer_status(tid, status)
+        _dbg("Timer-Status: %s -> %s" % (_u(t.get("name", "")), status))
+
+
 def _check_recording_timers():
     import time as _time
     now = _time.time()
+    try:
+        _check_direct_recordings(now)
+        _update_running_timers(now)
+    except Exception as e:
+        _dbg("Timer-Abgleich fehlgeschlagen: %s" % e)
     for t in _get_valid_pending_timers():
         start = t.get("start_time", 0)
         if now < start:
@@ -1668,8 +1952,8 @@ def _open_native_timer_editor(session, item):
     # Nutzt Enigma2s eingebauten Timer-Editor NUR als Eingabemaske fuer
     # Start-/Endzeit (native Datum/Uhrzeit-Spinner, viel angenehmer per
     # Fernbedienung als Texteingabe). Der editierte Eintrag wird NICHT
-    # selbst als nativer Timer registriert - wir lesen nur begin/end aus
-    # dem Ergebnis aus und legen daraus ganz normal einen eigenen
+    # selbst als nativer Timer registriert - wir lesen nur begin/end und den
+    # Speicherort aus dem Ergebnis aus und legen daraus ganz normal einen eigenen
     # recording_timer an (wie auch das WebIF es tut), inkl. Wecktimer.
     try:
         from Screens.TimerEntry import TimerEntry
@@ -1687,18 +1971,49 @@ def _open_native_timer_editor(session, item):
         ref.setName(_b("StreamAnything"))
 
         name  = item.get("name", "Aufnahme")
-        begin = int(_time.time()) + 3600
+        # Nur wenige Minuten Vorlauf: eine Stunde wuerde das Datum ab 23 Uhr
+        # auf den naechsten Tag setzen, was beim Aendern der Uhrzeit untergeht.
+        begin = (int(_time.time()) // 60 + 5) * 60
         end   = begin + 3600
-        draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None, justplay=True)
+        draft = RecordTimerEntry(ServiceReference(ref), begin, end, _b(name), _b(""), None)
+        if hasattr(draft, "marginBefore"):
+            # openATV rechnet bei Aufnahmen den eingestellten Vor-/Nachlauf
+            # dazu. Hier soll genau die gewaehlte Zeit gelten.
+            draft.marginBefore = draft.marginAfter = 0
+            draft.eventBegin   = begin
+            draft.eventEnd     = end
+        # Vorbelegung fuer das Feld "Speicherort". Gespeichert wird der Ordner
+        # nur, wenn er im Dialog geaendert wurde, sonst gilt die Einstellung.
+        preset = _fs_path(_get_setting("recording_dir", RECORDING_DIR) or RECORDING_DIR).rstrip("/\\") + "/"
+        draft.dirname = preset
+
+        # Der Dialog merkt sich den Ordner als zuletzt benutzten Timer-Ordner.
+        # Das soll normale TV-Timer nicht beeinflussen.
+        last_dir_cfg = last_dir = None
+        try:
+            from Components.config import config
+            last_dir_cfg = config.movielist.last_timer_videodir
+            last_dir     = last_dir_cfg.value
+        except Exception:
+            pass
 
         def on_edited(answer):
+            if last_dir_cfg is not None and last_dir_cfg.value != last_dir:
+                try:
+                    last_dir_cfg.value = last_dir
+                    last_dir_cfg.save()
+                except Exception:
+                    pass
             if not answer or not answer[0]:
                 return
             entry = answer[1]
+            chosen = _fs_path(getattr(entry, "dirname", None) or "").rstrip("/\\")
+            if chosen == preset.rstrip("/\\"):
+                chosen = ""
             timer = _streams.add_recording_timer(
                 item.get("name", "Aufnahme"), item.get("url", ""),
                 entry.begin, item.get("user_agent", ""),
-                max(60, entry.end - entry.begin),
+                max(60, entry.end - entry.begin), _u(chosen),
             )
             _register_wakeup_timer(timer["id"], timer["name"], timer["start_time"])
 
@@ -3833,6 +4148,18 @@ def main(session, **kwargs):
     session.open(StreamAnywhereScreen)
 
 
+def sessionstart(reason, session=None, **kwargs):
+    # Ohne Session koennten geplante Aufnahmen nichts melden, solange das
+    # Plugin seit dem Start noch nicht geoeffnet wurde.
+    global _session
+    if reason == 0 and session is not None:
+        _session = session
+        try:
+            _install_shutdown_guard()
+        except Exception as e:
+            _dbg("Schutz vor dem Ausschalten nicht aktiv: %r" % e)
+
+
 def autostart(reason, **kwargs):
     global _autostart_timer
     if reason != 0:
@@ -3874,5 +4201,10 @@ def Plugins(**kwargs):
             name  = "StreamAnything",
             where = PluginDescriptor.WHERE_AUTOSTART,
             fnc   = autostart,
+        ),
+        PluginDescriptor(
+            name  = "StreamAnything",
+            where = PluginDescriptor.WHERE_SESSIONSTART,
+            fnc   = sessionstart,
         ),
     ]

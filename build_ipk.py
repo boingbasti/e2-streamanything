@@ -21,8 +21,8 @@ VERSION = _ET.parse(os.path.join(SCRIPT_DIR, "StreamAnything", "meta.xml")).find
 OUTPUT_FILE = os.path.join(SCRIPT_DIR, f"{PLUGIN_NAME}_{VERSION}_{ARCHITECTURE}.ipk")
 
 # Logos die zum Plugin gehoeren und bei Updates ersetzt werden duerfen.
-# Alle anderen PNGs in logos/ sind User-Uploads und werden gesichert/wiederhergestellt.
-SYSTEM_LOGOS = "type_stream.png|type_folder.png|sel.png"
+# Alle anderen PNGs/JPGs in logos/ sind User-Uploads und werden gesichert/wiederhergestellt.
+SYSTEM_LOGOS = "type_stream.png|type_folder.png|sel.png|sel_grabbed.png"
 
 PREINST_SCRIPT = f"""#!/bin/sh
 LOGO_DIR="{INSTALL_PATH}/logos"
@@ -30,7 +30,7 @@ BACKUP_DIR="/tmp/streamanything_logo_backup"
 if [ -d "$LOGO_DIR" ]; then
     rm -rf "$BACKUP_DIR"
     mkdir -p "$BACKUP_DIR"
-    for f in "$LOGO_DIR"/*.png; do
+    for f in "$LOGO_DIR"/*.png "$LOGO_DIR"/*.jpg; do
         [ -f "$f" ] || continue
         cp "$f" "$BACKUP_DIR/$(basename "$f")"
     done
@@ -43,7 +43,7 @@ rm -rf {INSTALL_PATH}/__pycache__
 LOGO_DIR="{INSTALL_PATH}/logos"
 BACKUP_DIR="/tmp/streamanything_logo_backup"
 if [ -d "$BACKUP_DIR" ]; then
-    for f in "$BACKUP_DIR"/*.png; do
+    for f in "$BACKUP_DIR"/*.png "$BACKUP_DIR"/*.jpg; do
         [ -f "$f" ] || continue
         fname=$(basename "$f")
         case "$fname" in
