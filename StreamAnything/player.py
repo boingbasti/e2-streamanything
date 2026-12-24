@@ -752,8 +752,12 @@ def _push_serviceapp_native_settings(opts, ext3):
         from Plugins.SystemPlugins.ServiceApp.serviceapp_client import (
             setExtEplayer3Settings, setServiceAppSettings, OPTIONS_SERVICEEXTEPLAYER3
         )
-        _dbg_cfg = getattr(config.plugins.serviceapp, "debug_logging", None)
-        debug_logging = _dbg_cfg.value if _dbg_cfg is not None else False
+        # Aeltere ServiceApp kennt debug_logging nicht. ConfigSubsection meldet
+        # einen fehlenden Eintrag als KeyError, getattr() mit Default hilft daher nicht.
+        try:
+            debug_logging = config.plugins.serviceapp.debug_logging.value
+        except (AttributeError, KeyError):
+            debug_logging = False
 
         try:
             from Plugins.SystemPlugins.ServiceApp.serviceapp_caps import HAS_HLS_QUALITY_SELECT as has_quality_select
